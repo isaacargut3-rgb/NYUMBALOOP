@@ -1,0 +1,47 @@
+-- Run once in a fresh Supabase development project. Never use real identity data in testing.
+begin;
+create table public.advertisers(user_id uuid primary key references auth.users on delete cascade, approved boolean not null default false);
+create table public.properties(id uuid primary key default gen_random_uuid(), owner uuid not null default auth.uid() references auth.users on delete cascade, title text not null check(char_length(title) between 5 and 120), estate text not null check(char_length(estate) between 2 and 100), kind text not null check(kind in ('Bedsitter','Single room','1 bedroom','2 bedrooms','3+ bedrooms')), rent integer not null check(rent between 1 and 100000000), deposit integer not null check(deposit>=0), charges integer not null default 0 check(charges>=0), description text not null check(char_length(description) between 10 and 2000), status text not null default 'pending' check(status in ('pending','published','paused','rejected')), confirmed_at timestamptz, created_at timestamptz not null default now());
+create table public.requests(id uuid primary key default gen_random_uuid(), property_id uuid not null references public.properties on delete cascade, sender uuid not null default auth.uid() references auth.users on delete cascade, kind text not null check(kind in ('enquiry','viewing','report')), message text not null check(char_length(message) between 5 and 1000), created_at timestamptz not null default now(), unique(property_id,sender,kind));
+create table public.favorites(user_id uuid not null default auth.uid() references auth.users on delete cascade, property_id uuid not null references public.properties on delete cascade, primary key(user_id,property_id));
+create table public.audit_log(id bigint generated always as identity primary key, property_id uuid not null, action text not null, created_at timestamptz default now());
+create index on public.properties(status,confirmed_at);
+create index on public.properties(estate,rent);
+create index on public.requests(property_id);
+alter table public.advertisers enable row level security;
+alter table public.properties enable row level security;
+alter table public.requests enable row level security;
+alter table public.favorites enable row level security;
+alter table public.audit_log enable row level security;
+revoke all on public.advertisers,public.properties,public.requests,public.favorites,public.audit_log from anon,authenticated;
+grant select (user_id,approved) on public.advertisers to authenticated;
+grant select on public.properties to anon,authenticated;
+grant insert(title,estate,kind,rent,deposit,charges,description) on public.properties to authenticated;
+grant select on public.requests to authenticated;
+grant insert(property_id,kind,message) on public.requests to authenticated;
+grant select,delete on public.favorites to authenticated;
+grant insert(property_id) on public.favorites to authenticated;
+create policy advertiser_self on public.advertisers for select to authenticated using(user_id=auth.uid());
+create policy public_current on public.properties for select to anon,authenticated using(status='published' and confirmed_at >= now()-interval '14 days');
+create policy owner_read on public.properties for select to authenticated using(owner=auth.uid());
+create policy approved_insert on public.properties for insert to authenticated with check(owner=auth.uid() and status='pending' and exists(select 1 from public.advertisers a where a.user_id=auth.uid() and a.approved));
+create policy request_read on public.requests for select to authenticated using(sender=auth.uid() or (kind<>'report' and exists(select 1 from public.properties p where p.id=property_id and p.owner=auth.uid())));
+create policy request_insert on public.requests for insert to authenticated with check(sender=auth.uid() and exists(select 1 from public.properties p where p.id=property_id and p.owner<>auth.uid() and p.status='published' and p.confirmed_at>=now()-interval '14 days'));
+create policy favorite_read on public.favorites for select to authenticated using(user_id=auth.uid());
+create policy favorite_insert on public.favorites for insert to authenticated with check(user_id=auth.uid() and exists(select 1 from public.properties p where p.id=property_id and p.status='published' and p.confirmed_at>=now()-interval '14 days'));
+create policy favorite_delete on public.favorites for delete to authenticated using(user_id=auth.uid());
+create function public.owner_action(p_id uuid,p_action text) returns void language plpgsql security definer set search_path='' as $$ begin
+if p_action='pause' then update public.properties set status='paused' where id=p_id and owner=auth.uid() and status='published';
+elsif p_action='reconfirm' then update public.properties set confirmed_at=now() where id=p_id and owner=auth.uid() and status='published' and exists(select 1 from public.advertisers a where a.user_id=auth.uid() and a.approved);
+else raise exception 'Invalid action'; end if;
+if not found then raise exception 'Action not allowed'; end if;
+insert into public.audit_log(property_id,action) values(p_id,p_action); end $$;
+revoke all on function public.owner_action(uuid,text) from public,anon,authenticated;
+grant execute on function public.owner_action(uuid,text) to authenticated;
+create function public.moderate_property(p_id uuid,p_status text) returns void language plpgsql security invoker set search_path='' as $$ begin
+if p_status not in ('published','rejected','paused') then raise exception 'Invalid status'; end if;
+update public.properties set status=p_status,confirmed_at=case when p_status='published' then now() else confirmed_at end where id=p_id and (p_status<>'published' or exists(select 1 from public.advertisers a where a.user_id=owner and a.approved));
+if not found then raise exception 'Property not eligible'; end if;
+insert into public.audit_log(property_id,action) values(p_id,p_status); end $$;
+revoke all on function public.moderate_property(uuid,text) from public,anon,authenticated;
+commit;
